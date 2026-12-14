@@ -1574,46 +1574,18 @@ export function bumpNotifyEpoch(): void {
 }
 
 export function insertSubs(node: Signal<any> | Computed<any>): void {
-  // §12d: stamp before walking — setSignal's staged-rewrite fast path skips
-  // the next walk for this node while the epoch holds (marking is idempotent).
   node._notifiedAt = notifyEpoch;
-  // Presence bits gate the optional-slot probes (see constants.ts): one
-  // masked read of the always-present _config instead of missing-property
-  // lookups in the hottest notify loop.
-  const cfg = (node as any)._config as number;
-  const hasSnapshot =
-    (cfg & CONFIG_HAS_SNAPSHOT) !== 0 && (node as any)._x?._snapshotValue !== undefined;
-
-  // Observe-tier fan-out: this walk visits every subscriber edge anyway, so
-  // the graph-size count is one local increment here and no field anywhere.
-  let fanOut = 0;
   for (let s = node._subs; s !== null; s = s._nextSub) {
     const sub = s._sub;
-    if (__OBSERVE__) fanOut++;
-    // Missed-wake latch (#3037): this write is landing while the subscriber
-    // is mid-recompute (a nested pull committing beneath its reads), and the
-    // heap refuses RECOMPUTING nodes. A gen-current link means the pass
-    // already validated this dep — the value it read is now stale — so latch
-    // for recompute's tail to reschedule. Untouched links need no latch (the
-    // pass either re-reads them fresh or trims them), and neither does the
-    // tail link: it is the read IN FLIGHT — read() links before it pulls, so
-    // this very commit is what that read returns.
-    // A signal's read returned before any write to it — the pass's own
-    // owned write to what it just read is a missed wake too (F-10).
     if (
       sub._flags & REACTIVE_RECOMPUTING_DEPS &&
       s._gen === sub._depGen &&
       (s !== sub._depsTail || !(node as Computed<any>)._fn)
     )
       sub._flags |= REACTIVE_MISSED_WAKE;
-    if (hasSnapshot && sub._config & CONFIG_IN_SNAPSHOT_SCOPE) {
-      sub._flags |= REACTIVE_SNAPSHOT_STALE;
-      continue;
-    }
     enqueueSub(sub);
     if (sub._flags & REACTIVE_OWNER_READS) markNode(sub._parent as Computed<any>, REACTIVE_CHECK);
   }
-  if (__OBSERVE__ && fanOut >= GRAPH_SIZE_WARN_AT) noteFanOut(node, fanOut);
 }
 
 /** Every flight `c` waits on is a `refresh()` re-ask (`_reask`): its own,

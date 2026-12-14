@@ -56,7 +56,6 @@ import type { Computed, NodeOptions, Owner } from "./types.js";
 
 export interface Effect<T> extends Computed<T>, Owner {
   _effectFn: (val: T, prev: T | undefined) => void | (() => void);
-  _errorFn?: (err: unknown, cleanup: () => void) => void;
   _modified: boolean;
   _prevValue: T | undefined;
   _type: number;
@@ -94,13 +93,12 @@ export function effect<T>(
   // (#4543): its staged first value applies now, so the commit replays
   // nothing and the next pass gets it as `prev`, as on a plain mount (#4556;
   // D-12). A lane's node (#4557): it queues none.
-  options?.defer
-    ? applyStaged(node)
-    : node._pendingValue === NOT_PENDING &&
-      (node._x?._transaction?._lane || node._type === EFFECT_USER || options?.schedule
-        ? globalQueue.enqueue(node._type, runEffect.bind(null, node), node._x?._transaction)
-        : // Type 0: the synchronous first render, not a queued run (D-19).
-          runEffect(node, 0));
+  if (!options?.defer) {
+    node._type === EFFECT_USER || options?.schedule
+      ? globalQueue.enqueue(node._type, (node._boundRunEffect ??= runEffect.bind(null, node)))
+      : // Type 0: the synchronous first render, not a queued run (D-19).
+        runEffect(node, 0);
+  }
   if (__DEV__ && !node._parent) {
     const message =
       "[NO_OWNER_EFFECT] Effects created outside a reactive context will never be disposed";
@@ -185,37 +183,14 @@ function escalate(node: Effect<any>, cause: unknown, subject?: DiagnosticSubject
 
 function runEffect(node: Effect<any>, type: number): void {
   if (!node._modified || node._flags & REACTIVE_DISPOSED) return;
-  // A queued run behind a fallback (boundaries.ts) waits for the reveal: a
-  // user effect's, which would read a DOM that is not attached, and a render
-  // effect's update too (maintainer, 2026-10-02: "we held the queue but let
-  // the sync renders through… we definitely shouldn't be showing portals
-  // early") — a Portal's or head-tag's render effect writes outside the
-  // hidden subtree. The synchronous first render on creation (`type` 0) is
-  // not a queued run and goes through, whichever boundary above is on its
-  // fallback then — an outer one about to reveal in this flush included
-  // (#4343). `_modified` stays set; the boundary re-queues the run
-  // (`release`).
-  if (type && heldRunHook?.(node)) return;
-  // An attach whose subtree holds a hole born into an open hold waits for
-  // that hold (#4574, verdict.ts `attachWaits`).
-  if (type && attachHook?.(node)) return;
-  // Error arm (#2840), user effects only: a compute-phase error that is still
-  // the node's settled state at effect time runs the bundle's error handler in
-  // this same imperative, writable scope. Unwrap the StatusError used for
-  // source tracking — user code gets the error it threw, as boundaries do. No
-  // handler: log and keep the system alive (the run was skipped). A handler
-  // (or logging) consumes the error; a handler throw falls to the shared
-  // catch below and escalates boundary-or-halt like any effect-phase throw.
-  // Render effects bypass: their errors route to boundaries synchronously in
-  // notifyEffectStatus, and a runner queued by an earlier valueChanged in the
-  // same flush must not be hijacked by a later-arriving error status.
   if (node._statusFlags & STATUS_ERROR && node._type === EFFECT_USER) {
     const err = unwrapStatusError(node._x?._error);
     node._prevValue = node._value;
     node._modified = false;
     try {
-      node._errorFn
-        ? node._errorFn(err, () => {
+      const errorFn = node._x?._errorFn;
+      errorFn
+        ? errorFn(err, () => {
             const prevCleanup = node._cleanup;
             node._cleanup = undefined;
             prevCleanup?.();
@@ -291,7 +266,7 @@ GlobalQueue._runEffect = runEffect as (el: Computed<unknown>) => void;
 export interface TrackedEffect extends Computed<void> {
   _modified: boolean;
   _type: number;
-  _run: () => void;
+  _boundRunEffect?: () => void;
 }
 
 /**
@@ -300,65 +275,14 @@ export interface TrackedEffect extends Computed<void> {
  * Uses stale reads.
  */
 export function trackedEffect(fn: () => void | (() => void), options?: NodeOptions<any>): void {
-  // A run owed at a hold's landing (#4607): `land`, made on first need, is
-  // queued with the hold's stashed runs; `owed` dedups it, and a later run
-  // that reads nothing held clears it.
-  let owed = false,
-    land: (() => void) | undefined;
   const run = () => {
-    // `_modified` is NOT redundant with the heap: the heap dedups within a
-    // pass, but several passes in one flush each enqueue `_run` into the same
-    // user queue, and this gate is what collapses them into one run.
     if (!node._modified || node._flags & REACTIVE_DISPOSED) return;
-    if (heldRunHook?.(node)) return;
     if (__DEV__) setTrackedQueueCallback(true);
-    const epoch = notifyEpoch;
-    owed = false;
     try {
       node._modified = false;
       recompute(node);
     } finally {
       if (__DEV__) setTrackedQueueCallback(false);
-    }
-    // A dep this run was served the committed value of (D-29) while a
-    // different value is staged commits without a notify to it: its
-    // subscriber walk predates the link. Re-run where that value commits
-    // (F-1). Writes that net to the committed value stage no change.
-    for (let d = node._deps; d !== null; d = d._nextDep) {
-      const dep = d._dep;
-      if (
-        dep._pendingValue !== NOT_PENDING &&
-        !(dep._config & CONFIG_OVERRIDE) &&
-        (dep._pendingValue !== dep._value || !Object.is(dep._pendingValue, dep._value))
-      ) {
-        // Held: it commits at its hold's landing, which runs the hold's
-        // stashed runs — but a run during the hold, for another dep, had
-        // consumed the one queued for it (#4607). Re-run there, as a
-        // stale reader would be (D-9); effect-phase code holds nothing (D-29).
-        if (dep._config & CONFIG_HELD) {
-          if (!owed) {
-            owed = true;
-            txOf(dep)._queues[EFFECT_USER - 1].push(
-              (land ||= () => {
-                if (owed) {
-                  node._modified = true;
-                  run();
-                }
-              })
-            );
-          }
-        }
-        // Staged this flush: the next round commits it. A memo is staged
-        // by this run's own pull (`read` links, then pulls), whose walk
-        // the recomputing run refuses (#4606); a signal written since the
-        // epoch is the run's own write, never observed (#3006).
-        else if (dep._notifiedAt <= epoch || (dep as Computed<unknown>)._fn) {
-          enqueueSub(node);
-          schedule();
-          // The re-run re-checks every dep, held ones included.
-          break;
-        }
-      }
     }
   };
 
@@ -388,7 +312,7 @@ export function trackedEffect(fn: () => void | (() => void), options?: NodeOptio
   // Status dispatch rides the SHARED notifier (statusNotifierOf keys off
   // _type): its error arm is behavior-identical to the closure that used to
   // live here, without the per-node NodeExtension allocation.
-  node._run = run;
+  node._boundRunEffect = run;
   // The first run rides the heap like every wake (GlobalQueue._update), so a
   // tracked effect created inside a render-effect callback runs after that
   // pass's staged writes commit, not before.

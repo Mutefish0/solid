@@ -549,7 +549,7 @@ export function slot(
     errored &&
     tracked &&
     c !== null &&
-    (el as Computed<any>)._time < clock &&
+    ((el as Computed<any>)._time ?? 0) < clock &&
     !((el as Computed<any>)._flags & REACTIVE_ZOMBIE);
 
   // ── U: no pass ──────────────────────────────────────────────────────────

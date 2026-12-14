@@ -107,6 +107,8 @@ export interface NodeExtension {
    * in the verdict lane; the landing adopts it instead of asking again (D-25,
    * F-9; verdict.ts `adoptParked`). Cleared by any later pass. */
   _parked?: PromiseLike<any>;
+  /** Optional effect error callback, stored on `_x` to keep hot nodes slim. */
+  _errorFn?: (err: unknown, cleanup: () => void) => void | (() => void);
 }
 
 export interface RawSignal<T> {
@@ -120,11 +122,11 @@ export interface RawSignal<T> {
   _owner?: Owner | null;
   _equals: false | ((a: T, b: T) => boolean);
   _config: number;
-  _time: number;
+  _time?: number;
   /** Epoch of the last subscriber walk: a re-write to a staged node with the
    * current epoch skips the walk (§12d). */
   _notifiedAt: number;
-  _pendingValue: T | typeof NOT_PENDING;
+  _pendingValue?: T | typeof NOT_PENDING;
   /** Cold extension — see NodeExtension. */
   _x: NodeExtension | null;
 }
@@ -169,7 +171,7 @@ export interface Computed<T> extends RawSignal<T>, Owner {
   /** True until a `loadingValue` node's first real answer lands: until then
    * `handleAsync` serves commit #0 instead of throwing. An error leaves it set,
    * so a retry serves the loading value again. */
-  _loading: boolean;
+  _loading?: boolean;
 }
 
 export interface Root extends Owner {
